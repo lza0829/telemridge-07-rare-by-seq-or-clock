@@ -21,6 +21,8 @@ class PolicyIn(BaseModel):
     downsample_n: int | None = None
     replay_window_sec: int | None = None
     frozen: str | None = None
+    downsample_mode: str | None = None
+    downsample_window_ms: int | None = None
 
 
 class DeviceIn(BaseModel):
@@ -137,13 +139,32 @@ def set_policy(body: PolicyIn):
             if body.replay_window_sec is not None
             else pol["replay_window_sec"],
             "frozen": body.frozen or pol["frozen"],
+            "downsample_mode": body.downsample_mode
+            if body.downsample_mode is not None
+            else pol["downsample_mode"],
+            "downsample_window_ms": body.downsample_window_ms
+            if body.downsample_window_ms is not None
+            else pol["downsample_window_ms"],
         }
         if fields["backpressure"] not in ("丢弃", "拒收", "降采样"):
             raise HTTPException(400, "背压模式无效")
+        if fields["downsample_mode"] not in telem.DOWNSAMPLE_MODES:
+            raise HTTPException(400, "稀样留样听法无效：只许模取或时间窗")
+        if int(fields["downsample_n"]) < 1:
+            raise HTTPException(400, "稀样间隔必须 >= 1")
+        if int(fields["downsample_window_ms"]) < 1:
+            raise HTTPException(400, "时间窗长度必须 >= 1 毫秒")
+        # 拨杆或背压变了：旧留样游标立即作废，防止新档按旧留样
+        if (
+            fields["downsample_mode"] != pol["downsample_mode"]
+            or fields["backpressure"] != pol["backpressure"]
+        ):
+            telem.reset_downsample_windows(conn)
         conn.execute(
             """
             UPDATE policy SET buffer_cap=?, soft_water=?, hard_water=?, backpressure=?,
-              downsample_n=?, replay_window_sec=?, frozen=? WHERE id=1
+              downsample_n=?, replay_window_sec=?, frozen=?, downsample_mode=?,
+              downsample_window_ms=? WHERE id=1
             """,
             (
                 fields["buffer_cap"],
@@ -153,6 +174,8 @@ def set_policy(body: PolicyIn):
                 fields["downsample_n"],
                 fields["replay_window_sec"],
                 fields["frozen"],
+                fields["downsample_mode"],
+                fields["downsample_window_ms"],
             ),
         )
         telem.add_event(conn, None, "改策略", str(fields))
@@ -165,6 +188,15 @@ def watermark():
     with db() as conn:
         pol = telem.get_policy(conn)
         depth = telem.active_depth(conn)
+        # 成功入缓只数在缓/待补（与深度口径一致），已发/丢弃各是各的账
+        status_rows = conn.execute(
+            "SELECT status, COUNT(*) AS c FROM buffer_rows "
+            "WHERE status IN ('在缓','待补') GROUP BY status"
+        ).fetchall()
+        by_status = {r["status"]: int(r["c"]) for r in status_rows}
+        skipped = conn.execute(
+            "SELECT COUNT(*) AS c FROM events WHERE kind='稀样跳过'"
+        ).fetchone()["c"]
         return {
             "depth": depth,
             "buffer_cap": pol["buffer_cap"],
@@ -172,6 +204,10 @@ def watermark():
             "hard_water": pol["hard_water"],
             "over_soft": depth >= int(pol["soft_water"]),
             "over_hard": depth >= int(pol["hard_water"]),
+            "downsample_mode": pol["downsample_mode"],
+            "admitted_by_status": by_status,
+            "admitted_total": sum(by_status.values()),
+            "downsample_skipped": int(skipped),
         }
 
 

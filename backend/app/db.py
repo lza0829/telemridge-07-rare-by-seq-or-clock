@@ -1,13 +1,19 @@
 from __future__ import annotations
+import os
 import sqlite3
 from contextlib import contextmanager
 from app.config import DB_PATH
 
 
 def connect() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    # 每次读取环境，便于测试线程与生产一致地按 TELEMRIDGE_DB 定位库
+    path = os.environ.get("TELEMRIDGE_DB", DB_PATH)
+    conn = sqlite3.connect(path, check_same_thread=False, timeout=5.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON")
+    # WAL 允许读写并发，配合 busy_timeout 消化短时间连续写入的锁等待
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=5000")
     return conn
 
 
@@ -41,7 +47,9 @@ def init_schema(conn: sqlite3.Connection) -> None:
           backpressure TEXT NOT NULL,
           downsample_n INTEGER NOT NULL,
           replay_window_sec INTEGER NOT NULL,
-          frozen TEXT NOT NULL DEFAULT '否'
+          frozen TEXT NOT NULL DEFAULT '否',
+          downsample_mode TEXT NOT NULL DEFAULT '模取',
+          downsample_window_ms INTEGER NOT NULL DEFAULT 1000
         );
         CREATE TABLE IF NOT EXISTS buffer_rows(
           id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -50,7 +58,16 @@ def init_schema(conn: sqlite3.Connection) -> None:
           payload TEXT NOT NULL,
           status TEXT NOT NULL,
           at TEXT NOT NULL,
+          ts_ms INTEGER NOT NULL DEFAULT 0,
           UNIQUE(device_id, seq)
+        );
+        CREATE TABLE IF NOT EXISTS downsample_windows(
+          device_id INTEGER PRIMARY KEY,
+          window_start_ms INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS device_seq(
+          device_id INTEGER PRIMARY KEY,
+          next_seq INTEGER NOT NULL DEFAULT 1
         );
         CREATE TABLE IF NOT EXISTS disconnects(
           device_id INTEGER PRIMARY KEY,
@@ -84,5 +101,32 @@ def init_schema(conn: sqlite3.Connection) -> None:
           projection TEXT NOT NULL,
           at TEXT NOT NULL
         );
+        """
+    )
+    # 老库迁移：补齐稀样留样听法与毫秒墙钟列
+    policy_cols = {r["name"] for r in conn.execute("PRAGMA table_info(policy)").fetchall()}
+    if "downsample_mode" not in policy_cols:
+        conn.execute("ALTER TABLE policy ADD COLUMN downsample_mode TEXT NOT NULL DEFAULT '模取'")
+    if "downsample_window_ms" not in policy_cols:
+        conn.execute(
+            "ALTER TABLE policy ADD COLUMN downsample_window_ms INTEGER NOT NULL DEFAULT 1000"
+        )
+    buffer_cols = {r["name"] for r in conn.execute("PRAGMA table_info(buffer_rows)").fetchall()}
+    if "ts_ms" not in buffer_cols:
+        conn.execute("ALTER TABLE buffer_rows ADD COLUMN ts_ms INTEGER NOT NULL DEFAULT 0")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS downsample_windows(
+          device_id INTEGER PRIMARY KEY,
+          window_start_ms INTEGER NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS device_seq(
+          device_id INTEGER PRIMARY KEY,
+          next_seq INTEGER NOT NULL DEFAULT 1
+        )
         """
     )

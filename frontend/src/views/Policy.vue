@@ -3,7 +3,7 @@
     <div class="page-head">
       <div>
         <h1>策略页</h1>
-        <p>缓冲上限、软硬水位、补传窗秒、冻结总开关。</p>
+        <p>缓冲上限、软硬水位、补传窗秒、冻结总开关，以及稀样留样听法（序号模取 / 时间窗留一）。</p>
       </div>
       <button class="secondary" @click="load">刷新</button>
     </div>
@@ -20,8 +20,28 @@
             <option>是</option>
           </select>
         </label>
+      </div>
+      <div class="row" style="margin-top: 0.8rem">
+        <label
+          >稀样留样听法（拨杆）
+          <select v-model="form.downsample_mode">
+            <option value="模取">序号模取</option>
+            <option value="时间窗">时间窗留一</option>
+          </select>
+        </label>
+        <label>稀样间隔 N（模取档）<input v-model.number="form.downsample_n" type="number" min="1" /></label>
+        <label
+          >时间窗毫秒（时间窗档）
+          <input v-model.number="form.downsample_window_ms" type="number" min="1" />
+        </label>
         <button @click="save">保存策略</button>
       </div>
+      <p class="msg">
+        当前听法：
+        <span class="tag" :class="form.downsample_mode === '模取' ? 'ok' : 'warn'">
+          {{ form.downsample_mode === "模取" ? "按序号留（seq % N == 1）" : "按时间留（每窗仅首笔）" }}
+        </span>
+      </p>
       <p class="msg" :class="{ err }">{{ msg }}</p>
     </div>
   </div>
@@ -47,9 +67,12 @@ async function save() {
         hard_water: form.hard_water,
         replay_window_sec: form.replay_window_sec,
         frozen: form.frozen,
+        downsample_mode: form.downsample_mode,
+        downsample_n: form.downsample_n,
+        downsample_window_ms: form.downsample_window_ms,
       })
     );
-    msg.value = "策略已保存";
+    msg.value = "策略已保存（拨杆改动已清旧窗游标，下一轮连写按新听法）";
   } catch (e) {
     err.value = true;
     msg.value = String(e.message || e);
